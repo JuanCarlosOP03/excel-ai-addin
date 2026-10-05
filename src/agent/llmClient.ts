@@ -73,6 +73,9 @@ export interface CompletionOptions {
 
 const CORS_PROXY = 'https://corsproxy.io/?';
 const MAX_RETRIES = 3;
+/** Demand spikes (rate limits, "model overloaded") last longer than a hiccup: wait up to about a minute. */
+const MAX_OVERLOAD_RETRIES = 6;
+const OVERLOAD_STATUS = new Set([429, 503, 529]);
 const MAX_RETRY_DELAY_SECONDS = 30;
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
 
@@ -134,6 +137,9 @@ const describeApiError = (settings: AppSettings, status: number, detail: string)
   if (status === 404 && /no longer available|not found|is not supported/i.test(detail) && /models?\//i.test(detail)) {
     return new Error(`The model "${activeConfig(settings).model}" is not available for your account. Choose another model in Settings (Load models shows the current ones). (${detail.slice(0, 200)})`);
   }
+  if (status === 503 || status === 529) {
+    return new Error(`The model "${activeConfig(settings).model}" is overloaded and still busy after several retries. Wait a minute and try again, or switch to another model from the model menu. (${detail.slice(0, 160)})`);
+  }
   return new Error(`API error (${status}): ${detail}`);
 };
 
@@ -146,10 +152,11 @@ const fetchWithRetry = async (settings: AppSettings, url: string, init: RequestI
     try {
       res = await fetch(url, init);
       if (res.ok) return res;
-      if (!RETRYABLE_STATUS.has(res.status) || attempt >= MAX_RETRIES) {
+      const limit = OVERLOAD_STATUS.has(res.status) ? MAX_OVERLOAD_RETRIES : MAX_RETRIES;
+      if (!RETRYABLE_STATUS.has(res.status) || attempt >= limit) {
         throw describeApiError(settings, res.status, errorDetail(await res.text(), res.statusText));
       }
-      reason = res.status === 429 ? 'rate limited' : `server error ${res.status}`;
+      reason = res.status === 429 ? 'rate limited' : res.status === 503 || res.status === 529 ? 'model overloaded' : `server error ${res.status}`;
     } catch (e) {
       if (isAbortError(e) || options.signal?.aborted) throw e;
       if (res) throw e; // An API error built above.
