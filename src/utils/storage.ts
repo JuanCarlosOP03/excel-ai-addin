@@ -224,7 +224,11 @@ const mergeSettings = (stored: Partial<AppSettings>): AppSettings => {
   settings.favorites = (Array.isArray(stored.favorites) ? stored.favorites : [])
     .filter(f => f && isProviderId(f.provider) && typeof f.model === 'string' && f.model.trim())
     .slice(0, MAX_FAVORITES)
-    .map(f => ({ provider: f.provider, model: f.model.trim(), label: str(f.label, '').trim() || f.model.trim(), ...(f.modelInfo?.id === f.model ? { modelInfo: f.modelInfo } : {}) }));
+    .map(f => {
+      const retired = f.provider === 'gemini' && RETIRED_GEMINI_MODEL.test(f.model.trim());
+      const model = retired ? PROVIDERS.gemini.defaultModel : f.model.trim();
+      return { provider: f.provider, model, label: str(f.label, '').trim() || model, ...(!retired && f.modelInfo?.id === f.model ? { modelInfo: f.modelInfo } : {}) };
+    });
   settings.customSkills = (Array.isArray(stored.customSkills) ? stored.customSkills : [])
     .filter(s => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.instructions === 'string')
     .slice(0, MAX_CUSTOM_SKILLS)
@@ -235,10 +239,16 @@ const mergeSettings = (stored: Partial<AppSettings>): AppSettings => {
     const saved = stored.providers?.[id];
     if (saved) settings.providers[id] = { ...settings.providers[id], ...saved };
     if (!PROVIDERS[id].editableBaseUrl) settings.providers[id].baseUrl = PROVIDERS[id].defaultBaseUrl;
+    if (id === 'gemini' && RETIRED_GEMINI_MODEL.test(settings.providers.gemini.model)) {
+      settings.providers.gemini.model = PROVIDERS.gemini.defaultModel;
+    }
     if (settings.providers[id].modelInfo?.id !== settings.providers[id].model) delete settings.providers[id].modelInfo;
   }
   return settings;
 };
+
+/** Gemini ids Google closed to new accounts (they answer 404); saved settings are moved to the current default. */
+const RETIRED_GEMINI_MODEL = /^gemini-(1\.|2\.5-flash)/;
 
 /** Converts the flat settings format used before the agent refactor. */
 const migrateLegacySettings = (legacy: Record<string, unknown>): AppSettings => {

@@ -131,6 +131,9 @@ const describeApiError = (settings: AppSettings, status: number, detail: string)
   if (/tool|function/i.test(detail) && /support|not available|no endpoints/i.test(detail)) {
     return new Error(`The model "${activeConfig(settings).model}" does not support tool calling, which the agent needs. Choose another model in Settings. (${detail})`);
   }
+  if (status === 404 && /no longer available|not found|is not supported/i.test(detail) && /models?\//i.test(detail)) {
+    return new Error(`The model "${activeConfig(settings).model}" is not available for your account. Choose another model in Settings (Load models shows the current ones). (${detail.slice(0, 200)})`);
+  }
   return new Error(`API error (${status}): ${detail}`);
 };
 
