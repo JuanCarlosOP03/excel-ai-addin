@@ -126,11 +126,12 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     label: 'Google Gemini',
     // Gemini's OpenAI-compatible endpoint supports tool calling and Bearer auth (no key in the URL).
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
+    // The "-latest" alias follows Google's current Flash model; fixed 2.5 ids are closed to new accounts.
+    defaultModel: 'gemini-flash-latest',
     editableBaseUrl: false,
     requiresKey: true,
     supportsProxy: false,
-    suggestedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    suggestedModels: ['gemini-flash-latest', 'gemini-3.8-flash'],
   },
   lmstudio: {
     label: 'LM Studio (local)',
