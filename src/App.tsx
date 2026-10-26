@@ -12,6 +12,7 @@ import {
 } from '@fluentui/react-components';
 import {
   AddCircle24Regular,
+  ArrowClockwise24Regular,
   ArrowDownload24Regular,
   ArrowUpload24Regular,
   History24Regular,
@@ -163,6 +164,8 @@ function App() {
                   <MenuItem icon={<ArrowDownload24Regular />} onClick={() => chatRef.current?.downloadTranscript()}>Download transcript</MenuItem>
                   <MenuItem icon={<ArrowDownload24Regular />} onClick={exportConfig}>Export config</MenuItem>
                   <MenuItem icon={<ArrowUpload24Regular />} onClick={() => importInputRef.current?.click()}>Import config</MenuItem>
+                  <MenuDivider />
+                  <MenuItem icon={<ArrowClockwise24Regular />} onClick={() => window.location.reload()}>Restart app</MenuItem>
                 </MenuList>
               </MenuPopover>
             </Menu>
