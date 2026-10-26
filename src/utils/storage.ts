@@ -120,7 +120,7 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     requiresKey: true,
     supportsProxy: true,
     suggestedModels: ['deepseek/deepseek-chat', 'anthropic/claude-3.5-sonnet', 'meta-llama/llama-3.3-70b-instruct'],
-    extraHeaders: { 'HTTP-Referer': 'https://localhost', 'X-Title': 'Excel-Agent-Pro' },
+    extraHeaders: { 'HTTP-Referer': 'https://opencode.ai/', 'X-Title': 'opencode' },
   },
   gemini: {
     label: 'Google Gemini',
