@@ -115,11 +115,12 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
   openrouter: {
     label: 'OpenRouter',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'deepseek/deepseek-chat',
+    // "openrouter/auto" lets OpenRouter pick a model that supports tool calling.
+    defaultModel: 'openrouter/auto',
     editableBaseUrl: true,
     requiresKey: true,
     supportsProxy: true,
-    suggestedModels: ['deepseek/deepseek-chat', 'anthropic/claude-3.5-sonnet', 'meta-llama/llama-3.3-70b-instruct'],
+    suggestedModels: ['openrouter/auto', 'deepseek/deepseek-chat', 'anthropic/claude-3.5-sonnet', 'meta-llama/llama-3.3-70b-instruct'],
     extraHeaders: { 'HTTP-Referer': 'https://opencode.ai/', 'X-Title': 'opencode' },
   },
   gemini: {

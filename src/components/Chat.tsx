@@ -1,7 +1,29 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Button, ProgressBar, Textarea, makeStyles, mergeClasses, tokens } from '@fluentui/react-components';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import {
+  Button,
+  Popover,
+  PopoverSurface,
+  PopoverTrigger,
+  ProgressBar,
+  Textarea,
+  makeStyles,
+  mergeClasses,
+  tokens,
+} from '@fluentui/react-components';
 import { MAX_FAVORITES, applyFavorite, loadSettings, saveSettings, activeModelLabel, type AppSettings } from '../utils/storage';
-import { archiveChat, debounce, getWorkbookId, kvDelete, kvGet, kvSet, listChatSessions, loadArchivedChat, type ChatSession } from '../utils/persistence';
+import {
+  clearChatSessions,
+  debounce,
+  deleteChatSession,
+  getWorkbookId,
+  kvDelete,
+  kvGet,
+  kvSet,
+  listChatSessions,
+  loadArchivedChat,
+  upsertChatSession,
+  type ChatSession,
+} from '../utils/persistence';
 import { runAgentLoop, type AgentEvent, type ApprovalDecision, type ApprovalRequest } from '../agent/agentLoop';
 import {
   canUndo,
@@ -13,13 +35,14 @@ import {
   type UndoStep,
 } from '../agent/excel';
 import { readAttachment, type Attachment } from '../agent/attachments';
-import { stripBinaryContent } from '../agent/context';
+import { compactHistory, estimateTokens, getContextBudget, stripBinaryContent, trimOldContent } from '../agent/context';
 import type { ChatMessage, TokenUsage } from '../agent/llmClient';
 import { findSkill, getSkills, type Skill } from '../agent/skills';
+import { HistoryPanel } from './HistoryPanel';
 import { Markdown } from './Markdown';
 import { ChangesCard, ToolCard } from './ToolCard';
-import { AttachButton, EffortMenu, ModelMenu, SkillsMenu } from './ComposerControls';
-import { ArrowUp24Filled, Stop24Filled } from '@fluentui/react-icons';
+import { AcceptAllButton, AttachButton, EffortMenu, ModelMenu, SkillsMenu } from './ComposerControls';
+import { ArrowMinimize20Regular, ArrowUndo20Regular, ArrowUp24Filled, Stop24Filled } from '@fluentui/react-icons';
 import type { ChangesItem, ChatItem, ToolItem } from './chatTypes';
 
 const useStyles = makeStyles({
@@ -81,8 +104,79 @@ const useStyles = makeStyles({
   },
   actions: {
     display: 'flex',
+    alignItems: 'center',
     flexWrap: 'wrap',
     gap: '6px',
+  },
+  contextButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '3px 8px',
+    borderRadius: tokens.borderRadiusMedium,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: tokens.colorNeutralBackground2,
+    color: tokens.colorNeutralForeground2,
+    fontSize: tokens.fontSizeBase100,
+    fontVariantNumeric: 'tabular-nums',
+    cursor: 'pointer',
+    ':hover': {
+      backgroundColor: tokens.colorNeutralBackground3,
+    },
+  },
+  contextBarTrack: {
+    width: '44px',
+    height: '5px',
+    borderRadius: tokens.borderRadiusCircular,
+    backgroundColor: tokens.colorNeutralBackground4,
+    overflow: 'hidden',
+    flexShrink: 0,
+  },
+  contextBarFill: {
+    display: 'block',
+    height: '100%',
+    borderRadius: tokens.borderRadiusCircular,
+    backgroundColor: tokens.colorBrandBackground,
+    transitionProperty: 'width',
+    transitionDuration: '150ms',
+  },
+  contextBarWarn: {
+    backgroundColor: tokens.colorPaletteDarkOrangeForeground1,
+  },
+  contextBarHigh: {
+    backgroundColor: tokens.colorPaletteRedForeground1,
+  },
+  contextLabel: {
+    whiteSpace: 'nowrap',
+  },
+  contextPopover: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    minWidth: '220px',
+    maxWidth: '280px',
+    fontSize: tokens.fontSizeBase200,
+  },
+  contextPopoverTitle: {
+    fontWeight: tokens.fontWeightSemibold,
+    fontSize: tokens.fontSizeBase300,
+  },
+  contextRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    gap: '12px',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  contextHint: {
+    color: tokens.colorNeutralForeground3,
+    fontSize: tokens.fontSizeBase100,
+    lineHeight: tokens.lineHeightBase200,
+  },
+  contextPopoverActions: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    gap: '6px',
+    paddingTop: '4px',
   },
   composer: {
     display: 'flex',
@@ -225,27 +319,55 @@ const parseSkillCommands = (text: string, settings: AppSettings): { text: string
 };
 
 interface StoredChat {
+  sessionId?: string;
   items: ChatItem[];
   history: ChatMessage[];
+  lastPromptTokens?: number | null;
 }
 
 const ATTACH_ACCEPT = '.csv,.tsv,.txt,.json,.md,.pdf,image/*';
 
-const saveChat = debounce(({ key, chat }: { key: string; chat: StoredChat }) => void kvSet(`chat:${key}`, chat));
+const saveChat = debounce(({ key, chat, session }: { key: string; chat: StoredChat; session?: ChatSession }) => {
+  if (chat.items.length === 0) {
+    void kvDelete(`chat:${key}`);
+    return;
+  }
+  void kvSet(`chat:${key}`, chat);
+  if (session) void upsertChatSession(key, session, chat);
+});
 
 let lastItemId = 0;
 const newId = () => `${Date.now().toString(36)}-${++lastItemId}`;
+const newSessionId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+const shortTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+const buildSessionMeta = (
+  id: string,
+  items: ChatItem[],
+  history: ChatMessage[],
+  lastPromptTokens: number | null
+): ChatSession => {
+  const title = items.find(i => i.kind === 'user')?.text ?? 'Chat';
+  const lastText = [...items].reverse().find(i => i.kind === 'assistant' || i.kind === 'user');
+  const preview =
+    lastText && (lastText.kind === 'assistant' || lastText.kind === 'user')
+      ? lastText.text.replace(/\s+/g, ' ').trim().slice(0, 120)
+      : undefined;
+  const messageCount = items.filter(i => i.kind === 'user' || i.kind === 'assistant').length;
+  const tokens = lastPromptTokens ?? estimateTokens(trimOldContent(history));
+  return { id, title, updatedAt: Date.now(), messageCount, preview, tokens };
+};
 
 /** "12.3k tokens in · 9.8k cached (80%) · 1.2k out" */
 const describeUsage = (usage: TokenUsage) => {
-  const short = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
   const parts: string[] = [];
-  if (usage.promptTokens) parts.push(`${short(usage.promptTokens)} tokens in`);
+  if (usage.promptTokens) parts.push(`${shortTokens(usage.promptTokens)} tokens in`);
   if (usage.cachedTokens) {
     const share = usage.promptTokens ? ` (${Math.round((usage.cachedTokens / usage.promptTokens) * 100)}% cached)` : ' (cached)';
-    parts.push(`${short(usage.cachedTokens)}${share}`);
+    parts.push(`${shortTokens(usage.cachedTokens)}${share}`);
   }
-  if (usage.completionTokens) parts.push(`${short(usage.completionTokens)} out`);
+  if (usage.completionTokens) parts.push(`${shortTokens(usage.completionTokens)} out`);
   return parts.join(' · ');
 };
 
@@ -276,6 +398,7 @@ export interface ChatHandle {
   downloadTranscript: () => void;
   listHistory: () => Promise<ChatSession[]>;
   openChat: (sessionId: string) => void;
+  toggleHistory: () => void;
 }
 
 export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) => {
@@ -295,9 +418,14 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
   // Sheet-qualified address of the current selection, shown above the input and given to the agent.
   const [selection, setSelection] = useState<string | null>(null);
   const [selectionDismissed, setSelectionDismissed] = useState(false);
+  const [lastPromptTokens, setLastPromptTokens] = useState<number | null>(null);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
   // Conversation in API format, including tool calls and results. Kept apart from the
   // displayed items so UI-only messages never reach the model.
   const historyRef = useRef<ChatMessage[]>([]);
+  const sessionIdRef = useRef<string>(newSessionId());
   const abortRef = useRef<AbortController | null>(null);
   const approvalsRef = useRef(new Map<string, (decision: ApprovalDecision) => void>());
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -309,12 +437,20 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
     let active = true;
     void (async () => {
       const id = await getWorkbookId();
-      const [chat, undo] = await Promise.all([kvGet<StoredChat>(`chat:${id}`), kvGet<UndoStep[][]>(`undo:${id}`)]);
+      const [chat, undo, savedSessions] = await Promise.all([
+        kvGet<StoredChat>(`chat:${id}`),
+        kvGet<UndoStep[][]>(`undo:${id}`),
+        listChatSessions(id),
+      ]);
       if (!active) return;
       storageKeyRef.current = id;
+      setSessions(savedSessions);
       if (chat) {
+        sessionIdRef.current = chat.sessionId ?? newSessionId();
         historyRef.current = chat.history ?? [];
+        setLastPromptTokens(typeof chat.lastPromptTokens === 'number' ? chat.lastPromptTokens : null);
         setItems(settleItems(chat.items ?? []));
+        setHistoryVersion(v => v + 1);
       }
       initUndo(undo ?? [], stack => void kvSet(`undo:${id}`, stack));
       setUndoAvailable(canUndo());
@@ -327,8 +463,19 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
 
   useEffect(() => {
     // Nothing is saved until the stored conversation has been restored.
-    if (storageKeyRef.current) saveChat({ key: storageKeyRef.current, chat: { items, history: stripBinaryContent(historyRef.current) } });
-  }, [items]);
+    const key = storageKeyRef.current;
+    if (!key) return;
+    const cleanHistory = stripBinaryContent(historyRef.current);
+    const hasContent = items.some(i => i.kind !== 'info');
+    const chat: StoredChat = {
+      sessionId: sessionIdRef.current,
+      items,
+      history: cleanHistory,
+      lastPromptTokens,
+    };
+    const session = hasContent ? buildSessionMeta(sessionIdRef.current, items, cleanHistory, lastPromptTokens) : undefined;
+    saveChat({ key, chat, session });
+  }, [items, lastPromptTokens, historyVersion]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' });
@@ -485,6 +632,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
           addItem({ kind: 'info', id: newId(), text: event.text });
           break;
         case 'usage':
+          if (typeof event.lastPromptTokens === 'number') setLastPromptTokens(event.lastPromptTokens);
           addItem({ kind: 'info', id: newId(), text: describeUsage(event.usage) });
           break;
       }
@@ -511,6 +659,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
         signal: controller.signal,
       });
       historyRef.current = result.history;
+      setHistoryVersion(v => v + 1);
       if (changes.length > 1) addItem({ kind: 'changes', id: newId(), entries: changes });
       if (result.status === 'error') addItem({ kind: 'error', id: newId(), text: result.error ?? 'Unknown error' });
       if (result.status === 'aborted') addItem({ kind: 'info', id: newId(), text: 'Stopped.' });
@@ -547,6 +696,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
         { role: 'user', content: '[Note: the user undid the most recent set of workbook changes you made.]' },
         { role: 'assistant', content: 'Noted: those changes were undone.' },
       ];
+      setHistoryVersion(v => v + 1);
       addItem({ kind: 'info', id: newId(), text: 'Last AI changes undone.' });
     } catch (e) {
       addItem({ kind: 'error', id: newId(), text: `Undo failed: ${errorText(e)}` });
@@ -555,36 +705,145 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
     }
   };
 
+  const handleCompact = async () => {
+    if (isRunning || historyRef.current.length === 0) return;
+    setIsRunning(true);
+    setActivity('Compacting conversation…');
+    setStartedAt(Date.now());
+    setNow(Date.now());
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const result = await compactHistory(settings, historyRef.current, controller.signal);
+      if (!result.compacted) {
+        addItem({ kind: 'info', id: newId(), text: 'Conversation is already compact.' });
+        return;
+      }
+      historyRef.current = result.history;
+      setHistoryVersion(v => v + 1);
+      setLastPromptTokens(prev =>
+        prev === null ? null : Math.max(0, prev - result.beforeTokens) + result.afterTokens
+      );
+      addItem({
+        kind: 'info',
+        id: newId(),
+        text: `Compacted conversation: ~${shortTokens(result.beforeTokens)} → ~${shortTokens(result.afterTokens)} tokens.`,
+      });
+    } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+        addItem({ kind: 'info', id: newId(), text: 'Stopped.' });
+      } else {
+        addItem({ kind: 'error', id: newId(), text: `Couldn't compact conversation: ${errorText(e)}` });
+      }
+    } finally {
+      abortRef.current = null;
+      setStatus('');
+      setIsRunning(false);
+    }
+  };
+
   /** Saves the current chat into the session archive and starts an empty one. */
   const newChat = async () => {
     if (isRunning) return;
     const workbookId = storageKeyRef.current;
     if (workbookId && items.some(i => i.kind !== 'info')) {
-      const firstUser = items.find(i => i.kind === 'user')?.text ?? 'Chat';
+      const cleanHistory = stripBinaryContent(historyRef.current);
+      const settled = settleItems(items);
+      const chat: StoredChat = { sessionId: sessionIdRef.current, items: settled, history: cleanHistory, lastPromptTokens };
+      const meta = buildSessionMeta(sessionIdRef.current, settled, cleanHistory, lastPromptTokens);
       try {
-        await archiveChat(workbookId, { items: settleItems(items), history: stripBinaryContent(historyRef.current) }, firstUser);
+        setSessions(await upsertChatSession(workbookId, meta, chat));
       } catch (e) {
         console.error('Failed to archive the chat', e);
       }
     }
+    sessionIdRef.current = newSessionId();
     historyRef.current = [];
+    setLastPromptTokens(null);
     setItems([]);
     setSelectedSkills([]);
+    setHistoryOpen(false);
+    setHistoryVersion(v => v + 1);
     if (workbookId) void kvDelete(`chat:${workbookId}`);
   };
 
-  /** Replaces the current chat with an archived one (the current chat is archived first). */
+  /** Replaces the current chat with an archived one (saving the current chat under its own id first). */
   const openChat = async (sessionId: string) => {
     if (isRunning) return;
+    if (sessionId === sessionIdRef.current) {
+      setHistoryOpen(false);
+      return;
+    }
     const workbookId = storageKeyRef.current;
     if (!workbookId) return;
     const archived = await loadArchivedChat<StoredChat>(workbookId, sessionId);
     if (!archived) return;
-    if (items.some(i => i.kind !== 'info')) await archiveChat(workbookId, { items: settleItems(items), history: stripBinaryContent(historyRef.current) }, items.find(i => i.kind === 'user')?.text ?? 'Chat');
+    if (items.some(i => i.kind !== 'info')) {
+      const cleanHistory = stripBinaryContent(historyRef.current);
+      const settled = settleItems(items);
+      const chat: StoredChat = { sessionId: sessionIdRef.current, items: settled, history: cleanHistory, lastPromptTokens };
+      const meta = buildSessionMeta(sessionIdRef.current, settled, cleanHistory, lastPromptTokens);
+      setSessions(await upsertChatSession(workbookId, meta, chat));
+    }
+    sessionIdRef.current = archived.sessionId ?? sessionId;
     historyRef.current = archived.history ?? [];
+    setLastPromptTokens(typeof archived.lastPromptTokens === 'number' ? archived.lastPromptTokens : null);
     setItems(settleItems(archived.items ?? []));
-    void kvSet(`chat:${workbookId}`, archived);
+    setHistoryOpen(false);
+    setHistoryVersion(v => v + 1);
+    void kvSet(`chat:${workbookId}`, { ...archived, sessionId: sessionIdRef.current });
     setUndoAvailable(canUndo());
+  };
+
+  const deleteChat = async (sessionId: string) => {
+    if (isRunning) return;
+    const workbookId = storageKeyRef.current;
+    if (!workbookId) return;
+    setSessions(await deleteChatSession(workbookId, sessionId));
+    if (sessionId === sessionIdRef.current) {
+      sessionIdRef.current = newSessionId();
+      historyRef.current = [];
+      setLastPromptTokens(null);
+      setItems([]);
+      setSelectedSkills([]);
+      setHistoryVersion(v => v + 1);
+      void kvDelete(`chat:${workbookId}`);
+    }
+  };
+
+  const clearHistory = async () => {
+    if (isRunning) return;
+    const workbookId = storageKeyRef.current;
+    if (!workbookId) return;
+    await clearChatSessions(workbookId);
+    setSessions([]);
+    sessionIdRef.current = newSessionId();
+    historyRef.current = [];
+    setLastPromptTokens(null);
+    setItems([]);
+    setSelectedSkills([]);
+    setHistoryVersion(v => v + 1);
+  };
+
+  const toggleHistory = async () => {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      return;
+    }
+    const workbookId = storageKeyRef.current;
+    if (workbookId) {
+      const existing = await listChatSessions(workbookId);
+      if (items.some(i => i.kind !== 'info') && !existing.some(s => s.id === sessionIdRef.current)) {
+        const cleanHistory = stripBinaryContent(historyRef.current);
+        const settled = settleItems(items);
+        const chat: StoredChat = { sessionId: sessionIdRef.current, items: settled, history: cleanHistory, lastPromptTokens };
+        const meta = buildSessionMeta(sessionIdRef.current, settled, cleanHistory, lastPromptTokens);
+        setSessions(await upsertChatSession(workbookId, meta, chat));
+      } else {
+        setSessions(existing);
+      }
+    }
+    setHistoryOpen(true);
   };
 
   const downloadTranscript = () => {
@@ -630,6 +889,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
     downloadTranscript,
     listHistory: () => (storageKeyRef.current ? listChatSessions(storageKeyRef.current) : Promise.resolve([])),
     openChat: id => void openChat(id),
+    toggleHistory: () => void toggleHistory(),
   }));
 
   const handlePaste = (e: React.ClipboardEvent) => {
@@ -651,6 +911,38 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
     attachments.some(a => a.kind === 'image') && modelInfo?.supportsImages === false ? 'The selected model does not accept images.'
     : attachments.some(a => a.kind === 'pdf') && modelInfo?.supportsFiles === false && modelInfo?.supportsImages === false ? 'The selected model may not accept PDF files.'
     : '';
+
+  const contextStats = useMemo(() => {
+    void historyVersion;
+    const history = historyRef.current;
+    const chatTokens = estimateTokens(trimOldContent(history));
+    const budget = getContextBudget(settings);
+    const autoCompactLimit = Number.isFinite(budget) ? budget : settings.maxContextTokens;
+    const modelWindow = modelInfo?.contextLength;
+    const contextLimit = modelWindow ?? settings.maxContextTokens;
+    const contextUsed = lastPromptTokens ?? chatTokens;
+    const overheadTokens = lastPromptTokens !== null ? Math.max(0, lastPromptTokens - chatTokens) : 0;
+    const contextPercent = contextLimit > 0 ? Math.min(100, Math.round((contextUsed / contextLimit) * 100)) : 0;
+    const budgetPercent = autoCompactLimit > 0 ? Math.round((chatTokens / autoCompactLimit) * 100) : 0;
+    const peakPercent = Math.max(contextPercent, budgetPercent);
+    const contextLevel = peakPercent >= 90 ? 'high' : peakPercent >= 75 ? 'warn' : 'ok';
+    const alreadySummary =
+      history.length <= 2 &&
+      typeof history[0]?.content === 'string' &&
+      history[0].content.startsWith('[Summary of the earlier conversation]');
+    const canCompact = history.length > 0 && !alreadySummary;
+    return {
+      chatTokens,
+      autoCompactLimit,
+      modelWindow,
+      contextLimit,
+      contextUsed,
+      overheadTokens,
+      contextPercent,
+      contextLevel,
+      canCompact,
+    };
+  }, [historyVersion, lastPromptTokens, modelInfo?.contextLength, settings]);
 
   const renderItem = (item: ChatItem) => {
     switch (item.kind) {
@@ -688,24 +980,118 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
 
 
   return (
-    <div className={styles.container}>
-      <div className={styles.history}>
-        {items.length === 0 && (
-          <div className={styles.empty}>
-            Ask the agent to analyze or change your workbook, for example:
-            <br />• "Create a Summary sheet with total sales per region using SUMIFS"
-            <br />• "Make a PivotTable and a chart of revenue by product"
-            <br />• "Why does F20 show #N/A?"
-            <br />• "Import the attached CSV as a table and highlight values over 1000"
-          </div>
-        )}
-        {items.map(renderItem)}
-        <div ref={bottomRef} />
-      </div>
+    <>
+      {historyOpen && (
+        <HistoryPanel
+          sessions={sessions}
+          activeSessionId={sessionIdRef.current}
+          isRunning={isRunning}
+          onOpenChat={id => void openChat(id)}
+          onDeleteChat={id => void deleteChat(id)}
+          onClearAll={() => void clearHistory()}
+          onNewChat={() => void newChat()}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+      <div className={styles.container} style={{ display: historyOpen ? 'none' : 'flex' }}>
+        <div className={styles.history}>
+          {items.length === 0 && (
+            <div className={styles.empty}>
+              Ask the agent to analyze or change your workbook, for example:
+              <br />• "Create a Summary sheet with total sales per region using SUMIFS"
+              <br />• "Make a PivotTable and a chart of revenue by product"
+              <br />• "Why does F20 show #N/A?"
+              <br />• "Import the attached CSV as a table and highlight values over 1000"
+            </div>
+          )}
+          {items.map(renderItem)}
+          <div ref={bottomRef} />
+        </div>
 
-      <div className={styles.actions}>
-        <Button size="small" onClick={handleUndo} disabled={!undoAvailable || isRunning}>Undo last AI changes</Button>
-      </div>
+        <div className={styles.actions}>
+          <Button
+            size="small"
+            icon={<ArrowUndo20Regular />}
+            onClick={handleUndo}
+            disabled={!undoAvailable || isRunning}
+            title="Undo last AI changes"
+          >
+            Undo
+          </Button>
+          <div className={styles.spacer} />
+          <Popover withArrow positioning="above">
+            <PopoverTrigger disableButtonEnhancement>
+              <button
+                type="button"
+                className={styles.contextButton}
+                aria-label={`Context window usage: ${contextStats.contextPercent}%`}
+                title="Context window usage — click for details"
+              >
+                <span className={styles.contextBarTrack} aria-hidden>
+                  <span
+                    className={mergeClasses(
+                      styles.contextBarFill,
+                      contextStats.contextLevel === 'warn' && styles.contextBarWarn,
+                      contextStats.contextLevel === 'high' && styles.contextBarHigh
+                    )}
+                    style={{ width: `${Math.max(contextStats.contextUsed > 0 ? 4 : 0, contextStats.contextPercent)}%` }}
+                  />
+                </span>
+                <span className={styles.contextLabel}>
+                  {shortTokens(contextStats.contextUsed)} / {shortTokens(contextStats.contextLimit)} ({contextStats.contextPercent}%)
+                </span>
+              </button>
+            </PopoverTrigger>
+            <PopoverSurface>
+              <div className={styles.contextPopover}>
+                <div className={styles.contextPopoverTitle}>Context window</div>
+                <div className={styles.contextRow}>
+                  <span>Prompt usage{lastPromptTokens !== null ? '' : ' (est.)'}</span>
+                  <b>{shortTokens(contextStats.contextUsed)} / {shortTokens(contextStats.contextLimit)} ({contextStats.contextPercent}%)</b>
+                </div>
+                <div className={styles.contextRow}>
+                  <span>Conversation (est.)</span>
+                  <span>~{shortTokens(contextStats.chatTokens)} / {shortTokens(contextStats.autoCompactLimit)}</span>
+                </div>
+                {contextStats.overheadTokens > 0 && (
+                  <div className={styles.contextRow}>
+                    <span>System prompt &amp; tools</span>
+                    <span>~{shortTokens(contextStats.overheadTokens)}</span>
+                  </div>
+                )}
+                <div className={styles.contextRow}>
+                  <span>Model window</span>
+                  <span>{contextStats.modelWindow ? shortTokens(contextStats.modelWindow) : 'Unknown (Settings limit)'}</span>
+                </div>
+                <div className={styles.contextHint}>
+                  Earlier turns auto-summarize above {shortTokens(contextStats.autoCompactLimit)} conversation tokens.
+                </div>
+                <div className={styles.contextPopoverActions}>
+                  <Button size="small" onClick={onOpenSettings}>Settings…</Button>
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    icon={<ArrowMinimize20Regular />}
+                    disabled={isRunning || !contextStats.canCompact}
+                    onClick={() => void handleCompact()}
+                  >
+                    Compact
+                  </Button>
+                </div>
+              </div>
+            </PopoverSurface>
+          </Popover>
+          <Button
+            size="small"
+            appearance="subtle"
+            icon={<ArrowMinimize20Regular />}
+            disabled={isRunning || !contextStats.canCompact}
+            title="Compact conversation: summarize earlier turns to free context window space"
+            onClick={() => void handleCompact()}
+          >
+            Compact
+          </Button>
+        </div>
 
       {isRunning && (
         <div className={mergeClasses(styles.activity, awaitingApproval && styles.activityAwaiting)} role="status" aria-live="polite">
@@ -798,6 +1184,7 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
           <AttachButton disabled={isRunning} onClick={() => fileInputRef.current?.click()} />
           <SkillsMenu skills={allSkills} selected={selectedSkills} disabled={isRunning} onChange={setSelectedSkills} onManage={onOpenSettings} />
           <div className={styles.spacer} />
+          <AcceptAllButton active={settings.autoApprove} disabled={isRunning} onToggle={() => updateSettings({ ...settings, autoApprove: !settings.autoApprove })} />
           <EffortMenu settings={settings} disabled={isRunning} onChange={effort => updateSettings({ ...settings, reasoningEffort: effort })} />
           <ModelMenu
             settings={settings}
@@ -822,7 +1209,8 @@ export const Chat = forwardRef<ChatHandle, ChatProps>(({ onOpenSettings }, ref) 
             )}
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 });
 

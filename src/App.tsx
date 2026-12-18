@@ -22,7 +22,6 @@ import {
 import { Settings } from './components/Settings';
 import { Chat, type ChatHandle } from './components/Chat';
 import { loadSettings, parseImportedSettings, saveSettings } from './utils/storage';
-import type { ChatSession } from './utils/persistence';
 
 const useStyles = makeStyles({
   appContainer: {
@@ -58,14 +57,6 @@ const useStyles = makeStyles({
     flex: 1,
     overflowY: 'auto',
   },
-  sessionLabel: {
-    maxWidth: '260px',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    display: 'inline-block',
-    verticalAlign: 'bottom',
-  },
   hiddenInput: {
     display: 'none',
   },
@@ -86,13 +77,8 @@ function App() {
   const [view, setView] = useState<'chat' | 'settings'>('chat');
   // Remounts the chat so re-imported settings are picked up.
   const [chatKey, setChatKey] = useState(0);
-  const [sessions, setSessions] = useState<ChatSession[]>([]);
   const chatRef = useRef<ChatHandle>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
-
-  const openHistory = () => {
-    chatRef.current?.listHistory().then(list => setSessions(list)).catch(e => console.error('Failed to load chat history', e));
-  };
 
   const exportConfig = () => downloadJson(loadSettings(), 'excel-ai-config.json');
 
@@ -114,31 +100,14 @@ function App() {
         <span className={styles.title}>Excel AI</span>
         {chatView && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
-            <Menu onOpenChange={(_, data) => data.open && openHistory()}>
-              <MenuTrigger disableButtonEnhancement>
-                <Button
-                  appearance="transparent"
-                  className={styles.headerButton}
-                  icon={<History24Regular />}
-                  aria-label="Chat history"
-                  title="Chat history"
-                />
-              </MenuTrigger>
-              <MenuPopover>
-                <MenuList>
-                  <MenuItem disabled>Previous chats</MenuItem>
-                  {sessions.length === 0 && <MenuItem disabled>No previous chats</MenuItem>}
-                  {sessions.map(s => (
-                    <MenuItem key={s.id} onClick={() => chatRef.current?.openChat(s.id)} title={s.title}>
-                      <span className={styles.sessionLabel}>{s.title}</span>
-                      <span style={{ opacity: 0.7, fontSize: 11, marginLeft: 6 }}>
-                        {new Date(s.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
-                      </span>
-                    </MenuItem>
-                  ))}
-                </MenuList>
-              </MenuPopover>
-            </Menu>
+            <Button
+              appearance="transparent"
+              className={styles.headerButton}
+              icon={<History24Regular />}
+              aria-label="Chat history"
+              title="Chat history"
+              onClick={() => chatRef.current?.toggleHistory()}
+            />
             <Button
               appearance="transparent"
               className={styles.headerButton}

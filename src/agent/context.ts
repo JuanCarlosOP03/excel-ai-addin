@@ -78,11 +78,68 @@ const transcript = (messages: ChatMessage[]): string => {
 const SUMMARY_PROMPT = `You summarize a conversation between a user and an AI agent that edits a Microsoft Excel workbook, so the agent can continue the work with less context.
 Write a concise summary (max ~400 words) in the user's language that preserves: the user's goals and preferences, what the agent changed (sheets, tables, ranges, formulas, charts, PivotTables, with exact names and addresses), important facts learned about the data, decisions made, and anything still pending. Do not invent details.`;
 
+/** Fraction of the model's context window the conversation may use (the rest is tools and output). */
+export const CONTEXT_WINDOW_SHARE = 0.6;
+
+export const getContextBudget = (settings: AppSettings): number => {
+  const config = settings.providers[settings.provider];
+  const contextLength = config.modelInfo?.id === config.model ? config.modelInfo.contextLength : undefined;
+  return Math.min(settings.maxContextTokens, contextLength ? Math.round(contextLength * CONTEXT_WINDOW_SHARE) : Infinity);
+};
+
 export interface FitResult {
   history: ChatMessage[];
   /** How the history was reduced, for an info message in the chat. */
   action?: 'summarized' | 'dropped';
 }
+
+export interface CompactResult {
+  history: ChatMessage[];
+  beforeTokens: number;
+  afterTokens: number;
+  compacted: boolean;
+}
+
+const SUMMARY_PREFIX = '[Summary of the earlier conversation]';
+
+/**
+ * Manually summarizes the entire conversation into a compact checkpoint so the user
+ * can free context window space between turns without losing key workbook facts.
+ */
+export const compactHistory = async (
+  settings: AppSettings,
+  history: ChatMessage[],
+  signal?: AbortSignal
+): Promise<CompactResult> => {
+  const trimmed = trimOldContent(history);
+  const beforeTokens = estimateTokens(trimmed);
+  if (trimmed.length === 0) return { history: trimmed, beforeTokens: 0, afterTokens: 0, compacted: false };
+
+  const alreadySummary =
+    trimmed.length <= 2 &&
+    typeof trimmed[0]?.content === 'string' &&
+    trimmed[0].content.startsWith(SUMMARY_PREFIX);
+  if (alreadySummary || (trimmed.length <= 2 && beforeTokens < 500)) {
+    return { history: trimmed, beforeTokens, afterTokens: beforeTokens, compacted: false };
+  }
+
+  const { content } = await createChatCompletion(settings, [
+    { role: 'system', content: SUMMARY_PROMPT },
+    { role: 'user', content: `Conversation to summarize:\n\n${transcript(trimmed)}` },
+  ], [], { signal });
+  if (!content?.trim()) throw new Error('The model returned an empty summary.');
+
+  const compacted: ChatMessage[] = [
+    { role: 'user', content: `${SUMMARY_PREFIX}\n${content.trim()}` },
+    { role: 'assistant', content: 'Understood. I will continue from this summary.' },
+  ];
+  return {
+    history: compacted,
+    beforeTokens,
+    afterTokens: estimateTokens(compacted),
+    compacted: true,
+  };
+};
 
 /**
  * Keeps the conversation under `budget` tokens: first trims old content, then summarizes

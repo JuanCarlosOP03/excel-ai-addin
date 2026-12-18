@@ -15,7 +15,7 @@ import {
   mergeClasses,
   tokens,
 } from '@fluentui/react-components';
-import { Attach24Regular, Clock24Regular, FastForward20Regular } from '@fluentui/react-icons';
+import { Attach24Regular, CheckmarkCircle24Regular, Clock24Regular, FastForward20Regular } from '@fluentui/react-icons';
 import {
   MAX_FAVORITES,
   PROVIDERS,
@@ -210,7 +210,34 @@ interface AttachButtonProps {
   onClick: () => void;
 }
 
-export const AttachButton: React.FC<AttachButtonProps> = ({ disabled, onClick }) => {
+interface AcceptAllButtonProps {
+  active: boolean;
+  disabled?: boolean;
+  onToggle: () => void;
+}
+
+export const AcceptAllButton: React.FC<AcceptAllButtonProps> = ({ active, disabled, onToggle }) => {
+  const styles = useStyles();
+  const title = active
+    ? 'Accept all edits: on. Workbook changes are applied without asking (irreversible actions still ask). Click to turn off.'
+    : 'Accept all edits: off. Click to apply workbook changes without asking (irreversible actions still ask).';
+  return (
+    <Button
+      size="small"
+      appearance="subtle"
+      shape="circular"
+      className={mergeClasses(styles.iconButton, active && styles.iconButtonActive)}
+      icon={<CheckmarkCircle24Regular />}
+      disabled={disabled}
+      aria-label="Accept all edits"
+      aria-pressed={active}
+      title={title}
+      onClick={onToggle}
+    />
+  );
+};
+
+export const AttachButton: React.FC<AttachButtonProps> =({ disabled, onClick }) => {
   const styles = useStyles();
   return (
     <Button

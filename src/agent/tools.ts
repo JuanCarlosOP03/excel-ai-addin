@@ -16,7 +16,11 @@ export type ToolName =
   | 'create_chart' | 'update_chart' | 'delete_chart'
   | 'create_pivot_table' | 'update_pivot_table' | 'delete_pivot_table';
 
+export type ToolGroup = 'core' | 'inspect' | 'data' | 'structure' | 'format' | 'charts';
+export const TOOL_GROUPS: readonly Exclude<ToolGroup, 'core'>[] = ['inspect', 'data', 'structure', 'format', 'charts'];
+
 interface ToolMeta {
+  group: ToolGroup;
   /** Changes the workbook: needs approval unless auto-approve is on. */
   mutating: boolean;
   /** Can't be undone: always needs approval, even with auto-approve. */
@@ -29,24 +33,24 @@ interface ToolMeta {
 // The executors also accept numbers, booleans and null.
 const CELL = {
   type: 'string',
-  description: 'Cell content. Numbers ("42", "0.15"), dates ("2024-01-31") and formulas ("=SUM(B2:B10)") are parsed as if typed into Excel.',
+  description: 'Value, date ("2024-01-31") or formula ("=SUM(B2:B10)").',
 };
 const MATRIX = { type: 'array', items: { type: 'array', items: CELL } };
-const SHEET_NAME = { type: 'string', description: 'Exact name of the target worksheet.' };
-const RANGE = (example: string) => ({ type: 'string', description: `A1-style range, e.g. "${example}".` });
+const SHEET_NAME = { type: 'string', description: 'Exact worksheet name.' };
+const RANGE = (example: string) => ({ type: 'string', description: `A1 range, e.g. "${example}".` });
 const STRINGS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
-const COLOR = (description: string) => ({ type: 'string', description: `${description} Hex color, e.g. "#FFC7CE".` });
+const COLOR = (description: string) => ({ type: 'string', description: `${description} Hex e.g. "#FFC7CE".` });
 const BOOL = (description?: string) => ({ type: 'boolean', ...(description ? { description } : {}) });
 const VALUE_FIELDS = {
   type: 'array',
-  description: 'Fields to aggregate.',
+  description: 'Aggregations.',
   items: {
     type: 'object',
     properties: {
-      field: { type: 'string', description: 'Source column name.' },
+      field: { type: 'string', description: 'Source column.' },
       summarize_by: { type: 'string', enum: ['Sum', 'Count', 'Average', 'Max', 'Min', 'Product', 'CountNumbers', 'StandardDeviation', 'StandardDeviationP', 'Variance', 'VarianceP'] },
       number_format: { type: 'string', description: 'e.g. "$#,##0".' },
-      name: { type: 'string', description: 'Display name; must differ from every source column name.' },
+      name: { type: 'string', description: 'Display name (differs from source columns).' },
     },
     required: ['field'],
   },
@@ -65,122 +69,128 @@ const tool = (
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } };
 };
 
-const READ: ToolMeta = { mutating: false };
-const WRITE: ToolMeta = { mutating: true };
-const IRREVERSIBLE: ToolMeta = { mutating: true, irreversible: true };
+const CORE_READ: ToolMeta = { group: 'core', mutating: false };
+const read = (group: ToolGroup, minApi?: string): ToolMeta => ({ group, mutating: false, ...(minApi ? { minApi } : {}) });
+const write = (group: ToolGroup, minApi?: string): ToolMeta => ({ group, mutating: true, ...(minApi ? { minApi } : {}) });
+const irrev = (group: ToolGroup): ToolMeta => ({ group, mutating: true, irreversible: true });
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
-  // --- Skills ------------------------------------------------------------------
-  tool('use_skill', READ,
-    'Load the expert instructions of a skill (listed in the system prompt) before building something it covers. Load each skill once per conversation.',
+  // --- Core (orchestrator) -----------------------------------------------------
+  tool('use_skill', CORE_READ,
+    'Load a skill playbook before delegating or building something it covers.',
     { skill_id: { type: 'string', description: 'Id from the skill list.' } },
     ['skill_id']),
 
-  // --- Delegation ---------------------------------------------------------------
-  tool('spawn_agents', READ,
-    'Split a large read-and-analyze task into up to 6 read-only sub-agents that run in parallel, then collect their reports. Each sub-agent gets its own conversation and can inspect the workbook (context, read_range, search, profile, trace) but cannot write. Use it when several parts of the workbook must be examined and doing it alone would take many slow reads. Do not use it for single-range questions.',
+  tool('spawn_agents', CORE_READ,
+    'Delegate workbook inspection or editing to 1-6 specialist sub-agents. Read-only sub-agents run in parallel; writers (allow_write: true) run sequentially with user approval. Pass only the tool_groups each sub-agent needs.',
     {
       specs: {
         type: 'array',
-        description: 'The sub-agents to run.',
         items: {
           type: 'object',
           properties: {
-            name: { type: 'string', description: 'Short role name, e.g. "pricing-reviewer".' },
-            task: { type: 'string', description: 'Precise task with sheet names, ranges and what to compute. It must be read-only.' },
-            extract: { type: 'string', description: 'What the report must contain, e.g. "the 5 largest variances with cell references".' },
+            name: { type: 'string', description: 'Short role name, e.g. "sales-editor".' },
+            task: { type: 'string', description: 'Exact task with sheet names, ranges and requirements.' },
+            tool_groups: {
+              type: 'array',
+              description: 'Tool groups to load (default ["inspect"]). "inspect": read/search/profile/trace; "data": write/formulas/sort/filter/validation; "structure": sheets/rows/cols/names; "format": styles/borders/conditional; "charts": charts/PivotTables.',
+              items: { type: 'string', enum: [...TOOL_GROUPS] },
+            },
+            allow_write: BOOL('Allow mutating tools (default false = read-only).'),
+            extract: { type: 'string', description: 'What to report back.' },
           },
           required: ['name', 'task'],
         },
       },
-      strategy: { type: 'string', description: 'Optional note about how the work was split.' },
+      strategy: { type: 'string' },
     },
     ['specs']),
 
+  tool('get_workbook_context', CORE_READ,
+    'Inspect workbook overview: worksheets, used ranges, sample rows, selection, tables, charts, PivotTables and named ranges.'),
+
   // --- Inspect and analyze ---------------------------------------------------
-  tool('get_workbook_context', READ,
-    'Inspect the workbook: all worksheets (used ranges, first row, charts, PivotTables), the active sheet with sample rows, the selection, Excel tables with headers, and named ranges.'),
-  tool('read_range', READ,
-    'Read cell values (and optionally formulas) from a range. Large ranges are truncated to the per-call cell limit; the result says which part was returned.',
-    { sheet_name: SHEET_NAME, range_address: RANGE('A1:F50'), include_formulas: BOOL('Also return the formulas.') },
+  tool('read_range', read('inspect'),
+    'Read cell values (and optionally formulas). Truncated to maxReadCells.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('A1:F50'), include_formulas: BOOL('Include formulas.') },
     ['sheet_name', 'range_address']),
-  tool('search_workbook', READ,
-    'Find cells whose content contains a text, in one sheet or the whole workbook.',
-    { query: { type: 'string' }, sheet_name: { type: 'string', description: 'Limit to this sheet (optional).' }, whole_cell: BOOL('Match the entire cell only.'), match_case: BOOL() },
+  tool('search_workbook', read('inspect'),
+    'Find cells containing text in a sheet or the whole workbook.',
+    { query: { type: 'string' }, sheet_name: { type: 'string' }, whole_cell: BOOL(), match_case: BOOL() },
     ['query']),
-  tool('profile_data', READ,
-    'Compute statistics for each column of a data set without reading every cell: type, filled/blank counts, distinct values, min/max/mean/median/sum for numbers and dates, top values for text. Use it first to understand large data.',
-    { table_name: { type: 'string' }, sheet_name: SHEET_NAME, range_address: RANGE('A1:H5000 (or one cell inside the data)'), has_headers: BOOL('Default true.'), max_rows: { type: 'number' } }),
-  tool('trace_formula', { mutating: false, minApi: '1.12' },
-    'Explain how a cell is calculated: list the cells its formula depends on (precedents) or the formulas that use it (dependents), with their formulas and values, a few levels deep.',
+  tool('profile_data', read('inspect'),
+    'Per-column statistics (types, blanks, distinct, min/max/mean/median/sum, top values) without reading every cell.',
+    { table_name: { type: 'string' }, sheet_name: SHEET_NAME, range_address: RANGE('A1:H5000'), has_headers: BOOL('Default true.'), max_rows: { type: 'number' } }),
+  tool('trace_formula', read('inspect', '1.12'),
+    'List precedent or dependent cells of a formula.',
     {
       sheet_name: SHEET_NAME,
       cell: { type: 'string', description: 'Single cell, e.g. "F20".' },
-      direction: { type: 'string', enum: ['precedents', 'dependents'], description: 'Default "precedents".' },
-      depth: { type: 'number', description: 'Levels to follow, 1-3 (default 1).' },
+      direction: { type: 'string', enum: ['precedents', 'dependents'] },
+      depth: { type: 'number', description: '1-3 (default 1).' },
     },
     ['sheet_name', 'cell']),
-  tool('find_formula_errors', READ,
-    'Find every formula that returns an error (#REF!, #N/A, #DIV/0!, #NAME?, #VALUE!…) in a range, a sheet or the whole workbook, with its formula.',
-    { sheet_name: { type: 'string', description: 'Optional; whole workbook when omitted.' }, range_address: RANGE('A1:Z500') }),
-  tool('read_attachment', READ,
-    'Read more rows of a table attachment (or more text of a text attachment, using start_row as the character offset).',
-    { attachment_id: { type: 'string' }, start_row: { type: 'number', description: 'First data row (1 = first row after the header).' }, row_count: { type: 'number' } },
+  tool('find_formula_errors', read('inspect'),
+    'Find formula error cells (#REF!, #N/A, #DIV/0!, #NAME?, #VALUE!…) in a range, sheet or workbook.',
+    { sheet_name: { type: 'string' }, range_address: RANGE('A1:Z500') }),
+  tool('read_attachment', read('inspect'),
+    'Read more rows of a table attachment or text chunk.',
+    { attachment_id: { type: 'string' }, start_row: { type: 'number', description: '1 = first data row.' }, row_count: { type: 'number' } },
     ['attachment_id']),
 
   // --- Sheets and names --------------------------------------------------------
-  tool('activate_worksheet', READ, 'Switch the visible worksheet tab so the user can see it.', { name: SHEET_NAME }, ['name']),
-  tool('create_worksheet', WRITE, 'Create a new worksheet and activate it. Fails if the name exists.',
-    { name: { type: 'string', description: 'Max 31 characters, none of \\ / ? * [ ] :' } }, ['name']),
-  tool('rename_worksheet', WRITE, 'Rename a worksheet.',
-    { name: SHEET_NAME, new_name: { type: 'string', description: 'Max 31 characters, none of \\ / ? * [ ] :' } }, ['name', 'new_name']),
-  tool('delete_worksheet', WRITE, 'Delete a worksheet (a hidden backup is kept so it can be undone).', { name: SHEET_NAME }, ['name']),
-  tool('set_worksheet_visibility', WRITE, 'Hide or unhide a worksheet.', { name: SHEET_NAME, visible: BOOL() }, ['name', 'visible']),
-  tool('create_named_range', WRITE, 'Define a workbook-level name for a range, usable in formulas (e.g. =SUM(Sales)).',
-    { name: { type: 'string', description: 'Letters, digits, underscores; must not look like a cell address.' }, sheet_name: SHEET_NAME, range_address: RANGE('B2:B100'), comment: { type: 'string' } },
+  tool('activate_worksheet', read('structure'), 'Switch visible worksheet tab.', { name: SHEET_NAME }, ['name']),
+  tool('create_worksheet', write('structure'), 'Create and activate a worksheet.',
+    { name: { type: 'string', description: 'Max 31 chars, no \\ / ? * [ ] :' } }, ['name']),
+  tool('rename_worksheet', write('structure'), 'Rename a worksheet.',
+    { name: SHEET_NAME, new_name: { type: 'string', description: 'Max 31 chars, no \\ / ? * [ ] :' } }, ['name', 'new_name']),
+  tool('delete_worksheet', write('structure'), 'Delete a worksheet (backup kept for undo).', { name: SHEET_NAME }, ['name']),
+  tool('set_worksheet_visibility', write('structure'), 'Hide or unhide a worksheet.', { name: SHEET_NAME, visible: BOOL() }, ['name', 'visible']),
+  tool('create_named_range', write('structure'), 'Create a workbook named range.',
+    { name: { type: 'string' }, sheet_name: SHEET_NAME, range_address: RANGE('B2:B100'), comment: { type: 'string' } },
     ['name', 'sheet_name', 'range_address']),
 
   // --- Data ----------------------------------------------------------------------
-  tool('write_table', WRITE,
-    'Write new tabular data and make it a native Excel table (header row, style, auto-fitted columns). Body cells may use formulas, including structured references like "=[@Price]*[@Qty]".',
+  tool('write_table', write('data'),
+    'Write headers + rows as a native Excel table (supports formulas and structured refs like "=[@Price]*[@Qty]").',
     {
       sheet_name: SHEET_NAME,
-      start_cell: { type: 'string', description: 'Top-left cell, e.g. "A1".' },
-      headers: STRINGS('Unique, non-empty column names.'),
-      rows: { ...MATRIX, description: 'Data rows; one value per header.' },
-      table_name: { type: 'string', description: 'Optional (letters, digits, underscores).' },
-      table_style: { type: 'string', description: 'e.g. "TableStyleMedium2" (default), "TableStyleLight9".' },
+      start_cell: { type: 'string', description: 'e.g. "A1".' },
+      headers: STRINGS('Unique column names.'),
+      rows: MATRIX,
+      table_name: { type: 'string' },
+      table_style: { type: 'string', description: 'Default "TableStyleMedium2".' },
     },
     ['sheet_name', 'start_cell', 'headers', 'rows']),
-  tool('convert_range_to_table', WRITE,
-    'Turn existing data into a native Excel table. Pass the data range or one cell inside the data.',
+  tool('convert_range_to_table', write('data'),
+    'Convert existing range to an Excel table.',
     { sheet_name: SHEET_NAME, range_address: RANGE('A1:F200'), has_headers: BOOL('Default true.'), table_name: { type: 'string' }, table_style: { type: 'string' } },
     ['sheet_name', 'range_address']),
-  tool('import_attachment', WRITE,
-    'Write a table attachment (CSV, TSV, JSON) into the workbook directly, without sending all its rows through the conversation.',
-    { attachment_id: { type: 'string' }, sheet_name: SHEET_NAME, start_cell: { type: 'string', description: 'Top-left cell, e.g. "A1".' }, as_table: BOOL('Make it an Excel table (default true).'), table_name: { type: 'string' } },
+  tool('import_attachment', write('data'),
+    'Import a CSV/TSV/JSON attachment directly into the workbook.',
+    { attachment_id: { type: 'string' }, sheet_name: SHEET_NAME, start_cell: { type: 'string', description: 'e.g. "A1".' }, as_table: BOOL('Default true.'), table_name: { type: 'string' } },
     ['attachment_id', 'sheet_name', 'start_cell']),
-  tool('set_range_values_or_formulas', WRITE,
-    'Write values or formulas into a cell or range. Use English function names and comma separators (e.g. "=XLOOKUP(A2,Data!A:A,Data!B:B)"). A single-cell range_address expands to fit the values. The result reports formula errors.',
-    { sheet_name: SHEET_NAME, range_address: RANGE('B2 or B2:D10'), values: { ...MATRIX, description: 'Rectangular 2D array (rows of cells).' } },
+  tool('set_range_values_or_formulas', write('data'),
+    'Write values or live English formulas (e.g. "=XLOOKUP(A2,Data!A:A,Data!B:B)"). Single cell expands to fit.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('B2 or B2:D10'), values: MATRIX },
     ['sheet_name', 'range_address', 'values']),
-  tool('clear_range', WRITE, 'Clear the contents, the formatting, or both from a range.',
-    { sheet_name: SHEET_NAME, range_address: RANGE('A2:F100'), what: { type: 'string', enum: ['contents', 'formats', 'all'], description: 'Default "contents".' } },
+  tool('clear_range', write('data'), 'Clear contents, formats, or both.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('A2:F100'), what: { type: 'string', enum: ['contents', 'formats', 'all'] } },
     ['sheet_name', 'range_address']),
-  tool('copy_range', WRITE,
-    'Copy or move a range to another place (same or another sheet). Can paste only values, formats or formulas, and transpose.',
+  tool('copy_range', write('data'),
+    'Copy or move a range (supports paste values/formats/formulas and transpose).',
     {
       source_sheet: SHEET_NAME,
       source_range: RANGE('A1:D20'),
-      destination_sheet: { type: 'string', description: 'Default: the source sheet.' },
-      destination_cell: { type: 'string', description: 'Top-left cell of the destination.' },
-      paste: { type: 'string', enum: ['all', 'values', 'formats', 'formulas'], description: 'Default "all".' },
+      destination_sheet: { type: 'string' },
+      destination_cell: { type: 'string', description: 'Top-left cell.' },
+      paste: { type: 'string', enum: ['all', 'values', 'formats', 'formulas'] },
       transpose: BOOL(),
-      move: BOOL('Cut and paste instead of copy.'),
+      move: BOOL('Cut instead of copy.'),
     },
     ['source_sheet', 'source_range', 'destination_cell']),
-  tool('fill_range', WRITE,
-    'Fill a formula, value or series from source cells into a larger destination range (like dragging the fill handle). The destination must include the source.',
+  tool('fill_range', write('data'),
+    'Extend a formula, value or series from source into destination (must include source).',
     {
       sheet_name: SHEET_NAME,
       source_range: RANGE('D2'),
@@ -188,56 +198,55 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       fill_type: { type: 'string', enum: ['FillDefault', 'FillCopy', 'FillSeries', 'FillFormats', 'FillValues', 'FillDays', 'FillWeekdays', 'FillMonths', 'FillYears', 'LinearTrend', 'GrowthTrend', 'FlashFill'] },
     },
     ['sheet_name', 'source_range', 'destination_range']),
-  tool('find_replace', WRITE, 'Replace text in cell contents, in a range, a sheet or the whole workbook.',
+  tool('find_replace', write('data'), 'Replace text in a range, sheet or workbook.',
     { find: { type: 'string' }, replace: { type: 'string' }, sheet_name: { type: 'string' }, range_address: RANGE('A1:F500'), whole_cell: BOOL(), match_case: BOOL() },
     ['find', 'replace']),
-  tool('remove_duplicates', WRITE, 'Remove duplicate rows from a range, comparing all or some columns.',
-    { sheet_name: SHEET_NAME, range_address: RANGE('A1:F500 (or one cell inside the data)'), columns: STRINGS('Header names or column letters to compare (default all).'), has_headers: BOOL('Default true.') },
+  tool('remove_duplicates', write('data'), 'Remove duplicate rows from a range.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('A1:F500'), columns: STRINGS('Headers or column letters (default all).'), has_headers: BOOL('Default true.') },
     ['sheet_name', 'range_address']),
-  tool('insert_range', WRITE,
-    'Insert blank rows ("5:7"), columns ("C:D") or cells (shifting existing cells down or right).',
-    { sheet_name: SHEET_NAME, range_address: RANGE('5:7, C:D or B2:C3'), shift: { type: 'string', enum: ['Down', 'Right'], description: 'Only for cells.' } },
+  tool('insert_range', write('structure'),
+    'Insert blank rows ("5:7"), columns ("C:D") or cells.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('5:7, C:D or B2:C3'), shift: { type: 'string', enum: ['Down', 'Right'] } },
     ['sheet_name', 'range_address']),
-  tool('delete_range', WRITE,
-    'Delete rows ("5:7"), columns ("C:D") or cells (shifting the rest up or left).',
-    { sheet_name: SHEET_NAME, range_address: RANGE('5:7, C:D or B2:C3'), shift: { type: 'string', enum: ['Up', 'Left'], description: 'Only for cells.' } },
+  tool('delete_range', write('structure'),
+    'Delete rows ("5:7"), columns ("C:D") or cells.',
+    { sheet_name: SHEET_NAME, range_address: RANGE('5:7, C:D or B2:C3'), shift: { type: 'string', enum: ['Up', 'Left'] } },
     ['sheet_name', 'range_address']),
-  tool('sort_range', WRITE,
-    'Sort data by one or more columns. Use table_name for Excel tables, or sheet_name + range_address (one cell sorts the surrounding data).',
+  tool('sort_range', write('data'),
+    'Sort a table or range by one or more columns.',
     {
       table_name: { type: 'string' },
       sheet_name: SHEET_NAME,
       range_address: RANGE('A1:F200'),
       sort_by: {
         type: 'array',
-        description: 'Sort keys in priority order.',
-        items: { type: 'object', properties: { column: { type: 'string', description: 'Header name, or column letter.' }, ascending: BOOL('Default true.') }, required: ['column'] },
+        items: { type: 'object', properties: { column: { type: 'string', description: 'Header or column letter.' }, ascending: BOOL('Default true.') }, required: ['column'] },
       },
       has_headers: BOOL('Default true.'),
     },
     ['sort_by']),
-  tool('filter_table', WRITE, 'Filter an Excel table column: show only some values, filter by condition, or clear the filter.',
+  tool('filter_table', write('data'), 'Filter an Excel table column or clear its filter.',
     {
       table_name: { type: 'string' },
       column: { type: 'string', description: 'Header name.' },
-      values: STRINGS('Show only rows whose value is in this list.'),
-      criteria1: { type: 'string', description: 'e.g. ">100", "<=2024-12-31", "=Pending", "*north*".' },
+      values: STRINGS('Allowed values.'),
+      criteria1: { type: 'string', description: 'e.g. ">100", "=Pending".' },
       criteria2: { type: 'string' },
       operator: { type: 'string', enum: ['And', 'Or'] },
-      clear: BOOL('Remove the filter from this column.'),
+      clear: BOOL('Clear filter.'),
     },
     ['table_name', 'column']),
-  tool('add_data_validation', WRITE, 'Restrict what can be entered in cells: dropdown lists, number/date/text-length limits, or a custom formula.',
+  tool('add_data_validation', write('data'), 'Add dropdowns or input validation rules to cells.',
     {
       sheet_name: SHEET_NAME,
       range_address: RANGE('C2:C200'),
       type: { type: 'string', enum: ['list', 'whole_number', 'decimal', 'date', 'text_length', 'custom'] },
       list_values: STRINGS('Dropdown options.'),
-      list_source: { type: 'string', description: 'Range with the options, e.g. "=Lists!$A$2:$A$10".' },
+      list_source: { type: 'string', description: 'e.g. "=Lists!$A$2:$A$10".' },
       operator: { type: 'string', enum: ['Between', 'NotBetween', 'EqualTo', 'NotEqualTo', 'GreaterThan', 'LessThan', 'GreaterThanOrEqualTo', 'LessThanOrEqualTo'] },
       value1: { type: 'string' },
       value2: { type: 'string' },
-      formula: { type: 'string', description: 'For "custom", e.g. "=COUNTIF($A:$A,A2)=1".' },
+      formula: { type: 'string', description: 'For "custom".' },
       error_message: { type: 'string' },
       input_message: { type: 'string' },
       allow_blank: BOOL('Default true.'),
@@ -245,16 +254,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     ['sheet_name', 'range_address', 'type']),
 
   // --- Formatting and layout ------------------------------------------------------
-  tool('format_range', WRITE, 'Apply visual and number formatting to a range. Only the provided properties change.',
+  tool('format_range', write('format'), 'Apply font, fill, number format, alignment, borders or autofit to a range.',
     {
       sheet_name: SHEET_NAME,
       range_address: RANGE('A1:D1'),
       font_bold: BOOL(),
       font_italic: BOOL(),
-      font_color: COLOR('Text color.'),
+      font_color: COLOR('Text.'),
       font_size: { type: 'number' },
-      fill_color: COLOR('Background, or "none" to clear it.'),
-      num_format: { type: 'string', description: 'e.g. "$#,##0.00", "0.0%", "yyyy-mm-dd", "@" for text.' },
+      fill_color: COLOR('Fill, or "none".'),
+      num_format: { type: 'string', description: 'e.g. "$#,##0.00", "0.0%", "yyyy-mm-dd", "@".' },
       horizontal_alignment: { type: 'string', enum: ['Left', 'Center', 'Right'] },
       wrap_text: BOOL(),
       borders: { type: 'string', enum: ['all', 'outline', 'none'] },
@@ -262,78 +271,78 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       autofit_columns: BOOL(),
     },
     ['sheet_name', 'range_address']),
-  tool('add_conditional_format', WRITE,
-    'Add conditional formatting: color scales, data bars, icon sets, or highlighting cells by value, text, rank, or formula.',
+  tool('add_conditional_format', write('format'),
+    'Add conditional formatting (color scale, data bar, icon set, cell value, text, top/bottom, or formula).',
     {
       sheet_name: SHEET_NAME,
       range_address: RANGE('D2:D200'),
       type: { type: 'string', enum: ['color_scale', 'data_bar', 'icon_set', 'cell_value', 'text_contains', 'top_bottom', 'formula'] },
-      min_color: COLOR('color_scale lowest (default red).'),
-      mid_color: COLOR('color_scale median (optional).'),
-      max_color: COLOR('color_scale highest (default green).'),
-      bar_color: COLOR('data_bar.'),
-      icon_style: { type: 'string', description: 'e.g. "ThreeTrafficLights1", "ThreeArrows", "FourRating", "FiveArrows".' },
+      min_color: COLOR('Lowest.'),
+      mid_color: COLOR('Median.'),
+      max_color: COLOR('Highest.'),
+      bar_color: COLOR('Bar.'),
+      icon_style: { type: 'string', description: 'e.g. "ThreeTrafficLights1", "ThreeArrows".' },
       operator: { type: 'string', enum: ['GreaterThan', 'LessThan', 'Between', 'NotBetween', 'EqualTo', 'NotEqualTo', 'GreaterThanOrEqual', 'LessThanOrEqual'] },
-      value1: { type: 'string', description: 'cell_value: number or formula, e.g. "100" or "=$H$1".' },
+      value1: { type: 'string', description: 'Number or formula.' },
       value2: { type: 'string' },
-      text: { type: 'string', description: 'text_contains.' },
-      rank: { type: 'number', description: 'top_bottom (default 10).' },
+      text: { type: 'string' },
+      rank: { type: 'number', description: 'Default 10.' },
       top_bottom_type: { type: 'string', enum: ['TopItems', 'BottomItems', 'TopPercent', 'BottomPercent'] },
-      formula: { type: 'string', description: 'Relative to the top-left cell, e.g. "=$E2<TODAY()".' },
-      fill_color: COLOR('Highlight fill (default light red).'),
+      formula: { type: 'string', description: 'e.g. "=$E2<TODAY()".' },
+      fill_color: COLOR('Highlight fill.'),
       font_color: COLOR('Highlight text.'),
       font_bold: BOOL(),
     },
     ['sheet_name', 'range_address', 'type']),
-  tool('set_rows_columns', WRITE,
-    'Set column widths / row heights (in points), auto-fit them, or hide/unhide whole rows ("5:7") or columns ("C:D"). For automatic sizing use autofit_rows/autofit_columns and omit the sizes; never pass 0 (it would hide them).',
+  tool('set_rows_columns', write('format'),
+    'Set column widths / row heights (> 0 points), autofit, or hide/unhide rows ("5:7") or columns ("C:D").',
     {
       sheet_name: SHEET_NAME,
       range_address: RANGE('C:D, 5:7 or A1:F1'),
-      hidden: BOOL('Hide (true) or unhide (false).'),
-      column_width: { type: 'number', description: 'Points, > 0 (default column ≈ 48, wide text column ≈ 150).' },
-      row_height: { type: 'number', description: 'Points, 1–409 (default row ≈ 15).' },
+      hidden: BOOL(),
+      column_width: { type: 'number', description: 'Points, > 0.' },
+      row_height: { type: 'number', description: 'Points, 1-409.' },
       autofit_columns: BOOL(),
       autofit_rows: BOOL(),
     },
     ['sheet_name', 'range_address']),
-  tool('freeze_panes', WRITE, 'Freeze the top rows and/or left columns of a sheet (0 and 0 unfreezes).',
+  tool('freeze_panes', write('format'), 'Freeze top rows and/or left columns (0 and 0 unfreezes).',
     { sheet_name: SHEET_NAME, rows: { type: 'number' }, columns: { type: 'number' } },
     ['sheet_name']),
-  tool('merge_cells', WRITE, 'Merge a range into one cell (or each row with across=true), or unmerge it.',
+  tool('merge_cells', write('format'), 'Merge or unmerge cells.',
     { sheet_name: SHEET_NAME, range_address: RANGE('A1:F1'), across: BOOL(), unmerge: BOOL() },
     ['sheet_name', 'range_address']),
-  tool('add_comment', { mutating: true, minApi: '1.10' }, 'Add a comment to a cell.',
+  tool('add_comment', write('format', '1.10'), 'Add a comment to a cell.',
     { sheet_name: SHEET_NAME, cell: { type: 'string' }, text: { type: 'string' } },
     ['sheet_name', 'cell', 'text']),
 
   // --- Charts and PivotTables -----------------------------------------------------
-  tool('create_chart', WRITE,
-    'Create a chart from a range that includes the header row and the category column; each numeric column becomes a series. To chart a summary, build it first.',
+  tool('create_chart', write('charts'),
+    'Create a chart from a range with headers and category column.',
     {
-      sheet_name: { type: 'string', description: 'Sheet with the data.' },
+      sheet_name: SHEET_NAME,
       data_range: RANGE('A1:C13'),
-      chart_type: { type: 'string', enum: [...CHART_TYPES], description: 'Default "ColumnClustered".' },
+      chart_type: { type: 'string', enum: [...CHART_TYPES] },
       title: { type: 'string' },
       series_by: { type: 'string', enum: ['Auto', 'Rows', 'Columns'] },
-      destination_sheet: { type: 'string', description: 'Default: the data sheet.' },
-      anchor_cell: { type: 'string', description: 'Top-left cell of the chart (default: right of the data).' },
-      width: { type: 'number', description: 'Points (default 480).' },
-      height: { type: 'number', description: 'Points (default 288).' },
+      destination_sheet: { type: 'string' },
+      anchor_cell: { type: 'string' },
+      width: { type: 'number' },
+      height: { type: 'number' },
       x_axis_title: { type: 'string' },
       y_axis_title: { type: 'string' },
       legend_position: { type: 'string', enum: ['Right', 'Bottom', 'Top', 'Left', 'None'] },
       chart_name: { type: 'string' },
     },
     ['sheet_name', 'data_range']),
-  tool('update_chart', WRITE, 'Change an existing chart: type, data, title, axis titles, legend, position, size or name.',
+  tool('update_chart', write('charts'), 'Update an existing chart.',
     {
       sheet_name: SHEET_NAME,
-      chart_name: { type: 'string', description: 'Name from get_workbook_context.' },
+      chart_name: { type: 'string' },
       chart_type: { type: 'string', enum: [...CHART_TYPES] },
       data_range: RANGE('A1:D13'),
       series_by: { type: 'string', enum: ['Auto', 'Rows', 'Columns'] },
-      title: { type: 'string', description: 'Empty string hides the title.' },
+      title: { type: 'string' },
       x_axis_title: { type: 'string' },
       y_axis_title: { type: 'string' },
       legend_position: { type: 'string', enum: ['Right', 'Bottom', 'Top', 'Left', 'None'] },
@@ -343,39 +352,40 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       new_name: { type: 'string' },
     },
     ['sheet_name', 'chart_name']),
-  tool('delete_chart', IRREVERSIBLE, 'Delete a chart. This cannot be undone.',
+  tool('delete_chart', irrev('charts'), 'Delete a chart (cannot be undone).',
     { sheet_name: SHEET_NAME, chart_name: { type: 'string' } }, ['sheet_name', 'chart_name']),
-  tool('create_pivot_table', WRITE,
-    'Create a PivotTable that summarizes data by category. The destination sheet must exist and must not overlap the source data.',
+  tool('create_pivot_table', write('charts'),
+    'Create a PivotTable on an existing non-overlapping sheet.',
     {
-      source: { type: 'string', description: 'Table name or sheet-qualified range with headers, e.g. "Data!A1:F500".' },
+      source: { type: 'string', description: 'Table name or "Data!A1:F500".' },
       destination_sheet: SHEET_NAME,
       destination_cell: { type: 'string', description: 'Default "A3".' },
-      rows: STRINGS('Columns to group rows by.'),
-      columns: STRINGS('Columns to spread across.'),
+      rows: STRINGS('Row fields.'),
+      columns: STRINGS('Column fields.'),
       values: VALUE_FIELDS,
-      filters: STRINGS('Columns to add as report filters.'),
+      filters: STRINGS('Filter fields.'),
       name: { type: 'string' },
     },
     ['source', 'destination_sheet']),
-  tool('update_pivot_table', WRITE, 'Change an existing PivotTable: add or remove row/column/filter/value fields, or refresh it after the source data changed.',
+  tool('update_pivot_table', write('charts'), 'Add/remove PivotTable fields or refresh it.',
     {
-      name: { type: 'string', description: 'PivotTable name from get_workbook_context.' },
-      add_rows: STRINGS('Fields to add as rows.'),
-      add_columns: STRINGS('Fields to add as columns.'),
-      add_filters: STRINGS('Fields to add as filters.'),
+      name: { type: 'string' },
+      add_rows: STRINGS('Row fields.'),
+      add_columns: STRINGS('Column fields.'),
+      add_filters: STRINGS('Filter fields.'),
       add_values: VALUE_FIELDS,
-      remove_fields: STRINGS('Fields (or value names like "Sum of Amount") to remove.'),
+      remove_fields: STRINGS('Fields or value names to remove.'),
       refresh: BOOL(),
     },
     ['name']),
-  tool('delete_pivot_table', IRREVERSIBLE, 'Delete a PivotTable. This cannot be undone.', { name: { type: 'string' } }, ['name']),
+  tool('delete_pivot_table', irrev('charts'), 'Delete a PivotTable (cannot be undone).', { name: { type: 'string' } }, ['name']),
 ];
 
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map(t => t.function.name));
 export const isToolName = (name: string): name is ToolName => TOOL_NAMES.has(name);
 export const isMutatingTool = (name: ToolName) => META[name]?.mutating ?? true;
 export const isIrreversibleTool = (name: ToolName) => META[name]?.irreversible ?? false;
+export const getToolGroup = (name: ToolName): ToolGroup | undefined => META[name]?.group;
 
 /** Tools this Excel supports, plus the names of the ones it doesn't. */
 export const getAvailableTools = () => {
@@ -387,6 +397,27 @@ export const getAvailableTools = () => {
     else unavailable.push(definition.function.name);
   }
   return { available, unavailable };
+};
+
+/** Lightweight toolset for the main orchestrator (keeps base prompt ~2k tokens). */
+export const getOrchestratorTools = () => {
+  const { available, unavailable } = getAvailableTools();
+  return {
+    available: available.filter(t => META[t.function.name as ToolName]?.group === 'core'),
+    unavailable,
+  };
+};
+
+/** Specialist toolset for a sub-agent, restricted to the requested groups and write permission. */
+export const getToolsForGroups = (groups: readonly ToolGroup[], allowWrite: boolean): ToolDefinition[] => {
+  const allowed = new Set<ToolGroup>(groups);
+  return getAvailableTools().available.filter(t => {
+    const name = t.function.name as ToolName;
+    if (name === 'use_skill' || name === 'spawn_agents') return false;
+    const meta = META[name];
+    if (!meta || !allowed.has(meta.group)) return false;
+    return allowWrite || !meta.mutating;
+  });
 };
 
 const at = (args: Record<string, unknown>, key: string, sheetKey = 'sheet_name') => `${args[sheetKey] ?? '?'}!${args[key] ?? '?'}`;
